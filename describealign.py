@@ -41,6 +41,11 @@ MIN_STRETCH_OFFSET = 30
 ORIGINAL_AUDIO_RETIMESTAMP_THRESHOLD_SECONDS = .001
 PREFERRED_AUDIO_LANGUAGE = 'eng'
 PRESERVATION_JOIN_FADE_SECONDS = .045
+MAX_SYNC_LAG_SECONDS = .081
+MIN_SYNC_CORRELATION = .55
+MIN_SYNC_SEPARATION = .05
+MAX_SUPPORT_GAP_SECONDS = 30.
+MIN_SUPPORTED_FRACTION = .75
 
 if PLOT_ALIGNMENT_TO_FILE:
   import matplotlib.pyplot as plt
@@ -348,7 +353,10 @@ def plan_preserved_audio(audio_times, video_times, path, similarity, rate, video
   local_discontinuity = np.abs(np.diff(video_times) - rate * np.diff(audio_times))
   max_discontinuity = float(np.max(local_discontinuity)) if len(local_discontinuity) else 0.
   offset_range = float(np.ptp(video_times - rate*audio_times))
-  max_unsupported = float(np.max(np.diff(np.r_[first_video, support, last_video])))
+  anchors = np.r_[first_video, support, last_video]
+  gaps = np.diff(anchors)
+  max_unsupported = float(np.max(gaps))
+  weak = np.flatnonzero(gaps > MAX_SUPPORT_GAP_SECONDS)
   window_edges = np.linspace(first_video, last_video, 1 + max(4, int((last_video-first_video)/15)))
   window_counts, _ = np.histogram(support, bins=window_edges)
   supported_fraction = float(np.mean(window_counts >= 20))
@@ -368,6 +376,8 @@ def plan_preserved_audio(audio_times, video_times, path, similarity, rate, video
     'tail_original_seconds': tail_seconds,
     'max_interior_original_seconds': max_interior,
     'max_unverified_overlap_seconds': max_unsupported,
+    'unsupported_ranges_seconds': [[float(anchors[i]), float(anchors[i+1])] for i in weak],
+    'replacement_span_count': len(spans),
     'max_local_discontinuity_seconds': max_discontinuity,
     'fitted_offset_range_seconds': offset_range,
     'supported_window_fraction': supported_fraction,
@@ -377,7 +387,8 @@ def plan_preserved_audio(audio_times, video_times, path, similarity, rate, video
     'join_fade_seconds': PRESERVATION_JOIN_FADE_SECONDS,
   }
   reasons = []
-  if not spans or last_video-first_video < 10 or supported_fraction < .75 or max_unsupported > 30:
+  if (not spans or last_video-first_video < 10 or supported_fraction < MIN_SUPPORTED_FRACTION
+      or max_unsupported > MAX_SUPPORT_GAP_SECONDS):
     reasons.append('insufficient_overlap_support')
   if not support.size or support[0]-first_video > 3 or last_video-support[-1] > 3:
     reasons.append('unverified_overlap_boundary')
@@ -406,6 +417,15 @@ def sync_features(pcm):
     wave.reshape(-1, block_size)**2, axis=1))) for wave in (mono, difference)])
 
 
+def reliable_sync_peak(correlation, separation):
+  return correlation >= MIN_SYNC_CORRELATION and separation >= MIN_SYNC_SEPARATION
+
+
+def measured_lag(window):
+  return (reliable_sync_peak(window.get('correlation', 0.), window.get('peak_separation', 0.))
+          and abs(window['lag_seconds']) > MAX_SYNC_LAG_SECONDS)
+
+
 def check_rendered_window(output_path, audio_index, original_pcm, start):
   margin = .250
   length = original_pcm.shape[1] / AUDIO_SAMPLE_RATE
@@ -432,7 +452,7 @@ def check_rendered_window(output_path, audio_index, original_pcm, start):
   strongest_other = max((score for index, score in enumerate(scores) if abs(index-peak_index) > 10),
                         default=-1.)
   separation = scores[peak_index] - strongest_other
-  passed = abs(lag) <= .081 and scores[peak_index] >= .55 and separation >= .05
+  passed = abs(lag) <= MAX_SYNC_LAG_SECONDS and reliable_sync_peak(scores[peak_index], separation)
   return {'video_seconds': start, 'status': 'passed' if passed else 'inconclusive',
           'lag_seconds': lag, 'correlation': scores[peak_index], 'peak_separation': separation}
 
@@ -453,6 +473,123 @@ def get_sync_windows(metrics, original_pcm):
     shared.append(sample_window(round(last-3.2, 2), 3.))
     tail = sample_window(round(last+.15, 2), min(3., round(metrics['tail_original_seconds']-.45, 2)))
   return shared, tail
+
+
+def sync_recheck_plan(metrics, reasons, shared_starts):
+  """Plan bounded probes only for a single continuous, unchanged-rate AD segment.
+
+  A pair is (movie time, optional supplied AD time). The latter tests placement,
+  never whether the description is synchronized with the original soundtrack.
+  """
+  soft = {'unverified_overlap_boundary', 'insufficient_overlap_support', 'post_render_sync_unverified'}
+  if set(reasons) - soft or metrics.get('replacement_span_count') != 1 or metrics['audio_retimed']:
+    return {}
+  first, last = metrics['first_replaced_video_seconds'], metrics['last_replaced_video_seconds']
+  if (last-first < 30 or max(metrics['intro_original_seconds'], metrics['tail_original_seconds'],
+                             metrics['source_ad_intro_trim_seconds'], metrics['source_ad_tail_trim_seconds']) > 15):
+    return {}
+
+  # Only the three interior slots can move. Never move a check of the credit splice.
+  plan = {}
+  for i, start in enumerate(shared_starts[:3]):
+    plan[f'interior_{i}'] = [(round(start+d, 3), None) for d in (-7., 7.)
+                             if first+.4 <= start+d <= last-3.4]
+
+  if ('unverified_overlap_boundary' in reasons and metrics['first_matched_video_seconds'] is not None
+      and metrics['last_matched_video_seconds'] is not None):
+    edges = [('start', first+.4, 1, metrics['first_matched_video_seconds']-first),
+             ('end', last-3.4, -1, last-metrics['last_matched_video_seconds'])]
+    for name, edge, direction, distance in edges:
+      if distance > 3:
+        # Tile the adjacent 15 seconds so each transient has a chance to match.
+        # A nearby shared match AND a direct check through the fade are required.
+        plan[name] = [(edge+direction*d, None) for d in range(0, 15, 3)]
+        plan[name+'_placement'] = [(edge, metrics['source_ad_intro_trim_seconds']+edge-first)]
+
+  # A local match can bridge a short hole, but cannot establish global support.
+  gaps = metrics.get('unsupported_ranges_seconds', [])
+  if ('insufficient_overlap_support' in reasons and 0 < len(gaps) <= 6
+      and metrics['supported_window_fraction'] >= MIN_SUPPORTED_FRACTION
+      and metrics['max_unverified_overlap_seconds'] <= 2*MAX_SUPPORT_GAP_SECONDS):
+    for i, (left, right) in enumerate(gaps):
+      center = (left+right)/2
+      # A new shared anchor must split the gap into two acceptable intervals.
+      plan[f'gap_{i}'] = [(center+d-1.5, None) for d in (0., -7., 7.)
+                          if max(center+d-left, right-center-d) <= MAX_SUPPORT_GAP_SECONDS]
+  return plan
+
+
+def freeze_sync_references(plan, movie, ad):
+  # The renderer changes both arrays in place. Keep only the small, needed excerpts.
+  refs = {}
+  for group in plan.values():
+    for start, source in group:
+      pcm, time = (movie, start) if source is None else (ad, source)
+      index = round(time*AUDIO_SAMPLE_RATE)
+      refs[start, source] = pcm[:,index:index+3*AUDIO_SAMPLE_RATE].copy()
+  return refs
+
+
+def recheck_sync(metrics, reasons, shared, tail, measure):
+  """Keep all initial evidence. A reliable lag anywhere vetoes a retry."""
+  has_tail = metrics['tail_original_seconds'] > .250
+  complete = len(shared) == (4 if has_tail else 3)
+  splice_ok = not has_tail or (complete and shared[3]['status'] == 'passed'
+                               and tail and tail['status'] == 'passed')
+  passed = complete and splice_ok and all(w['status'] == 'passed' for w in shared)
+  if not passed:
+    reasons.append('post_render_sync_unverified')
+  result = {'status': 'passed' if passed else 'review_required',
+            'shared_windows': shared, 'restored_tail_window': tail}
+  if not reasons or not complete or not splice_ok or any(measured_lag(w) for w in shared):
+    return result
+  plan = sync_recheck_plan(metrics, reasons, [w['video_seconds'] for w in shared])
+  for i in range(3):
+    if shared[i]['status'] == 'passed':
+      plan.pop(f'interior_{i}', None)
+  if not plan:
+    return result
+
+  trials = {}
+  review = {'initial_reasons': list(reasons), 'initial_shared_windows': shared,
+            'checks': trials, 'status': 'review_required'}
+  result['recheck'] = review
+  selected = list(shared)
+  try:
+    for name, probes in plan.items():
+      trials[name] = []
+      for start, source in probes:
+        trial = measure(start, source)
+        if source is not None:
+          trial['source_seconds'] = source
+        trials[name].append(trial)
+  except (subprocess.SubprocessError, OSError, ValueError):
+    reasons.append('post_render_decode_failed')
+    result['status'] = 'review_required'
+    return result
+  if any(measured_lag(w) for group in trials.values() for w in group):
+    result['status'] = 'review_required'
+    if 'post_render_sync_unverified' not in reasons:
+      reasons.append('post_render_sync_unverified')
+    return result
+  # Resolve each warning independently. Passing the supplied-track comparison alone
+  # says nothing about sync with the picture, and can never replace a shared check.
+  matches = {name: next((w for w in group if w['status'] == 'passed'), None)
+             for name, group in trials.items()}
+  for i in range(3):
+    selected[i] = matches.get(f'interior_{i}') or shared[i]
+  if (len({w['video_seconds'] for w in selected}) == len(selected)
+      and all(w['status'] == 'passed' for w in selected)):
+    result.update(status='passed', shared_windows=selected)
+    if 'post_render_sync_unverified' in reasons:
+      reasons.remove('post_render_sync_unverified')
+  for prefix, reason in [('gap_', 'insufficient_overlap_support'),
+                         (('start', 'end'), 'unverified_overlap_boundary')]:
+    required = [match for name, match in matches.items() if name.startswith(prefix)]
+    if required and all(required):
+      reasons.remove(reason)
+  review['status'] = 'review_required' if reasons else 'passed'
+  return result
 
 
 def media_timestamp_seconds(value):
@@ -555,7 +692,7 @@ def verify_original_streams(source, rendered):
 
 
 def write_validation_manifest(manifest_path, video_path, ad_path, output_path, metrics, reasons,
-                              references, source_probe):
+                              references, source_probe, recheck_refs=None):
   # This sidecar is only authoritative for a newly rendered, explicitly scoped output.
   audio_index = sum(stream['codec_type'] == 'audio' for stream in source_probe['streams'])
   rendered_probe = ffmpeg.probe(output_path, cmd=get_ffprobe(), show_chapters=None)
@@ -575,12 +712,11 @@ def write_validation_manifest(manifest_path, video_path, ad_path, output_path, m
         tail = check_rendered_window(output_path, audio_index, pcm, start)
     except (subprocess.SubprocessError, OSError, ValueError):
       reasons.append('post_render_decode_failed')
-  passed = (len(shared) >= 3 and all(window['status'] == 'passed' for window in shared)
-            and (metrics['tail_original_seconds'] <= .250 or bool(tail and tail['status'] == 'passed')))
-  if not passed:
-    reasons.append('post_render_sync_unverified')
-  metrics['post_render_sync'] = {'status': 'passed' if passed else 'review_required',
-                                 'shared_windows': shared, 'restored_tail_window': tail}
+  def measure(start, source):
+    if not recheck_refs or (start, source) not in recheck_refs:
+      raise ValueError('Missing original reference for sync recheck')
+    return check_rendered_window(output_path, audio_index, recheck_refs[start, source], start)
+  metrics['post_render_sync'] = recheck_sync(metrics, reasons, shared, tail, measure)
   output = Path(output_path).absolute()
   manifest = {
     'schema': 1,
@@ -1704,6 +1840,8 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
           if no_pitch_correction and abs(1-median_slope) > JUST_NOTICEABLE_DIFF_IN_FREQ_RATIO:
             reasons.append('pitch_correction_disabled')
           references = get_sync_windows(metrics, video_arr) if spans else None
+          plan = sync_recheck_plan(metrics, reasons, [t for t, _ in references[0]]) if references else {}
+          recheck_refs = freeze_sync_references(plan, video_arr, audio_desc_arr)
 
         match_audio_levels(video_arr, audio_desc_arr)
 
@@ -1744,7 +1882,7 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
                        median_slope, stretch_audio, no_pitch_correction, ffmpeg_command)
       if validation_manifest is not None:
         write_validation_manifest(validation_manifest, video_file, audio_desc_file, output_filename,
-                                  metrics, reasons, references, source_probe)
+                                  metrics, reasons, references, source_probe, recheck_refs)
 
     except Exception as e:
       failures.append((video_file, audio_desc_file, str(e)))

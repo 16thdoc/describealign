@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -112,7 +113,7 @@ class ExitStatusTests(unittest.TestCase):
       arguments = [str(video), str(audio), '--yes', '--output_dir',
                    str(Path(temp_dir, 'out')), '--alignment_dir', str(Path(temp_dir, 'plots'))]
       for entry in ([sys.executable, str(Path(da.__file__))],
-                    [str(Path(sys.executable).parent / 'Scripts' / 'describealign.exe')]
+                    [str(Path(sysconfig.get_path('scripts')) / 'describealign.exe')]
                     if os.name == 'nt' else [sys.executable, '-m', 'describealign']):
         result = subprocess.run(entry + arguments, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

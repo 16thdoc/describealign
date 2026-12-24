@@ -191,6 +191,35 @@ measurements. The file is written after the render even when it requires review,
 so callers must check the verdict independently of the exit status. Narration
 completeness and sound quality require a listening review.
 
+#### Second sync check
+
+The validation path retries weak matches automatically for a single continuous
+AD segment that needed only a trim or delay. It requires at least 30 seconds of
+overlap and limits trims and restored ends to 15 seconds each. It leaves the
+rendered media alone.
+
+- The original probes are three seconds long at 20%, 50% and 80% of the overlap.
+  An inconclusive probe can use shared audio seven seconds earlier or later.
+  Credit-splice and restored-tail checks must pass at their original positions.
+- At an uncertain boundary, five adjacent three-second windows look for shared
+  sound. The supplied track must also match the added stream at the edge.
+- With at least 75% support across the original alignment, up to six weak
+  intervals of 30–60 seconds can be rechecked. Each needs a fresh shared match
+  that leaves at most 30 seconds on either side. Larger gaps, sparse global
+  support, edits, retiming and stream or chapter failures still require review.
+- A distinct peak (correlation at least 0.55 and separation at least 0.05) over
+  81 ms off in either round prevents automatic clearance. Decode errors also
+  keep the output under review.
+
+When a retry runs, `metrics.post_render_sync.recheck` records the original
+reasons and windows, every additional probe, and the outcome. The selected
+`shared_windows` retain their actual measured timestamps. A timing check can
+pass while another issue remains. Always check the top-level `verdict`.
+
+Run the local regression suite with `python -m unittest discover -s tests -v`
+from the checkout after installing the package in editable mode. The binary
+packaging workflow is available by manual dispatch.
+
 ### Drag and Drop
 
 You can drag files or folders directly into the GUI input lists. Unsupported extensions are ignored.

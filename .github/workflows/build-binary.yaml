@@ -1,5 +1,5 @@
 name: Build
-on: push
+on: workflow_dispatch
 
 jobs:
   build:
@@ -44,7 +44,7 @@ jobs:
 
       - name: Set build vars
         id: build-vars
-        run: echo "version=$(cat version)" >> "$GITHUB_OUTPUT"
+        run: echo "version=$(python -c 'import describealign; print(describealign.__version__)')" >> "$GITHUB_OUTPUT"
 
       - name: Build Executable
         run: |
