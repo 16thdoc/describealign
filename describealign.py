@@ -198,10 +198,11 @@ def get_preferred_audio_stream_index(media_file):
   return 0
 
 # read audio from file with ffmpeg and convert to numpy array
-def parse_audio_from_file(media_file, num_channels=2, preferred_language=False):
+def parse_audio_from_file(media_file, num_channels=2, preferred_language=False, audio_stream_index=None):
   # retrieve the selected audio track, injecting silence/trimming to force timestamps to match up
   # for example, when the video starts before the audio this fills that starting gap with silence
-  audio_stream_index = get_preferred_audio_stream_index(media_file) if preferred_language else 0
+  if audio_stream_index is None:
+    audio_stream_index = get_preferred_audio_stream_index(media_file) if preferred_language else 0
   ffmpeg_command = ffmpeg.input(media_file).output('-', format='s16le', acodec='pcm_s16le',
                                                    af='aresample=async=1:first_pts=0',
                                                    map=f'0:a:{audio_stream_index}',
@@ -805,6 +806,28 @@ def media_timestamp_seconds(value):
   return seconds if np.isfinite(seconds) else None
 
 
+def is_description_stream(stream):
+  if stream.get('codec_type') != 'audio':
+    return False
+  flags, tags = stream.get('disposition', {}), stream.get('tags', {})
+  return (any(flags.get(key) == 1 for key in ('visual_impaired', 'descriptions')) or
+          any(str(tags.get(key, '')).strip().casefold() == 'audio description'
+              for key in ('title', 'handler_name')))
+
+
+def plan_ad_replacement(probe):
+  """Keep original stream indices for mapping and audio ordinals for decoding."""
+  tracks = [s for s in probe['streams'] if s.get('codec_type') == 'audio']
+  old = [s for s in tracks if is_description_stream(s)]
+  if len(old) != 1 or len(tracks) < 2 or not any(s.get('codec_type') == 'video' for s in probe['streams']):
+    raise ValueError('Replacement needs one identified AD track, a separate soundtrack and video.')
+  candidates = [i for i, s in enumerate(tracks) if s is not old[0]]
+  reference = next((i for i in candidates if tracks[i].get('tags', {}).get('language', '').lower()
+                    == PREFERRED_AUDIO_LANGUAGE), candidates[0])
+  kept = [s for s in probe['streams'] if s is not old[0]]
+  return dict(probe, streams=kept), reference, old[0]['index']
+
+
 def verify_original_streams(source, rendered):
   tolerance = .100
   issues = []
@@ -899,6 +922,13 @@ def write_validation_manifest(manifest_path, video_path, ad_path, output_path, m
   audio_index = sum(stream['codec_type'] == 'audio' for stream in source_probe['streams'])
   rendered_probe = ffmpeg.probe(output_path, cmd=get_ffprobe(), show_chapters=None)
   preservation = verify_original_streams(source_probe, rendered_probe)
+  if 'replaced_ad_stream_index' in metrics:
+    tracks = [s for s in rendered_probe['streams'] if s.get('codec_type') == 'audio']
+    if (len(tracks) != audio_index+1 or not is_description_stream(tracks[-1])
+        or any(is_description_stream(t) for t in tracks[:-1])):
+      raise ValueError('Replacement did not produce exactly one final AD track.')
+    if preservation['status'] != 'passed':
+      raise ValueError('Could not verify preservation of all remaining streams and chapters.')
   metrics['original_stream_preservation'] = preservation
   if preservation['status'] != 'passed':
     reasons.append('original_stream_preservation_unverified')
@@ -1235,7 +1265,7 @@ def is_first_video_track_ad(video_file):
 def write_replaced_media_to_disk(output_filename, media_arr, video_file=None, audio_desc_file=None,
                                  setts_cmd=None, video_offset=None, after_start_key_frame=None,
                                  median_slope=1., retimestamp_original_audio=False,
-                                 preserve_original_dispositions=False):
+                                 preserve_original_dispositions=False, retained_streams=None):
   # if a media array is given, stretch_audio is enabled and media_arr should be added to the video
   if media_arr is not None:
     media_input = ffmpeg.input('pipe:', format='s16le', acodec='pcm_s16le', ac=2, ar=AUDIO_SAMPLE_RATE)
@@ -1243,11 +1273,16 @@ def write_replaced_media_to_disk(output_filename, media_arr, video_file=None, au
     if video_file is None:
       write_command = ffmpeg.output(media_input, output_filename, loglevel='error').overwrite_output()
     else:
-      original_video = ffmpeg.input(video_file, dn=None)
+      original_video = ffmpeg.input(video_file, dn=None) if retained_streams is None else ffmpeg.input(video_file)
       # Match non-stretch output: preserve original streams first, append AD.
       # AD-first output made downstream last-track labeling mark an original
       # language track as AD, and the old a:1 override also mislabeled originals.
-      original_audio_count = get_stream_count(video_file, 'a')
+      if retained_streams is None:
+        inputs = [original_video]
+        original_audio_count = get_stream_count(video_file, 'a')
+      else:
+        inputs = [original_video[str(s['index'])] for s in retained_streams]
+        original_audio_count = sum(s['codec_type'] == 'audio' for s in retained_streams)
       ad_disposition = 'visual_impaired+descriptions'
       if original_audio_count == 0:
         ad_disposition = 'default+' + ad_disposition
@@ -1260,8 +1295,11 @@ def write_replaced_media_to_disk(output_filename, media_arr, video_file=None, au
       # "-max_interleave_delta 0" is sometimes necessary to fix an .mkv bug that freezes audio/video:
       #   ffmpeg bug warning: [matroska @ 0000000002c814c0] Starting new cluster due to timestamp
       # more info about the bug and fix: https://reddit.com/r/ffmpeg/comments/efddfs/
-      write_command = ffmpeg.output(original_video, media_input, output_filename,
-                                    acodec='copy', vcodec='copy', scodec='copy',
+      if retained_streams is None:
+        kwargs.update(acodec='copy', vcodec='copy', scodec='copy')
+      else:
+        kwargs['c'] = 'copy'
+      write_command = ffmpeg.output(*inputs, media_input, output_filename,
                                     max_interleave_delta='0', loglevel='error',
                                     **kwargs).overwrite_output()
     run_async_ffmpeg_command(write_command, media_arr, f"write output file: {output_filename}")
@@ -1915,7 +1953,10 @@ def align(video_features, audio_desc_features, video_energy, audio_desc_energy):
 # combines videos with matching audio files (e.g. audio descriptions)
 # this is the main function of this script, it calls the other functions in order
 def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitch_correction=False,
-            output_dir=default_output_dir, alignment_dir=default_alignment_dir, validation_manifest=None):
+            output_dir=default_output_dir, alignment_dir=default_alignment_dir, validation_manifest=None,
+            replace_ad=False):
+  if replace_ad and validation_manifest is None:
+    raise ValueError('--replace_ad requires --stretch_audio and --validation_manifest.')
   video_files, has_audio_extensions = get_sorted_filenames(video, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS)
 
   if yes == False and sum(has_audio_extensions) > 0:
@@ -2004,7 +2045,12 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
 
       num_channels = 2 if stretch_audio else 1
       print("  reading video file...\r", end='')
-      video_arr = parse_audio_from_file(video_file, num_channels, preferred_language=True)
+      if replace_ad:
+        probe = ffmpeg.probe(video_file, cmd=get_ffprobe(), show_chapters=None)
+        source_probe, reference_index, replaced_index = plan_ad_replacement(probe)
+        video_arr = parse_audio_from_file(video_file, num_channels, audio_stream_index=reference_index)
+      else:
+        video_arr = parse_audio_from_file(video_file, num_channels, preferred_language=True)
 
       print("  computing video features... \r", end='')
       video_energy = get_energy(video_arr)
@@ -2044,11 +2090,14 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
       if stretch_audio:
         spans = None
         if validation_manifest is not None:
-          source_probe = ffmpeg.probe(video_file, cmd=get_ffprobe(), show_chapters=None)
+          if not replace_ad:
+            source_probe = ffmpeg.probe(video_file, cmd=get_ffprobe(), show_chapters=None)
           movie_duration = source_probe['format']['duration']
           spans, metrics, reasons = plan_preserved_audio(
             audio_desc_times, video_times, path, similarity_percent, median_slope,
             video_arr.shape[1], audio_desc_arr.shape[1], float(movie_duration))
+          if replace_ad:
+            metrics.update(replaced_ad_stream_index=replaced_index, reference_audio_ordinal=reference_index)
           if no_pitch_correction and abs(1-median_slope) > JUST_NOTICEABLE_DIFF_IN_FREQ_RATIO:
             reasons.append('pitch_correction_disabled')
           if (any(w-v >= 25*AUDIO_SAMPLE_RATE for _, _, v, w in spans)
@@ -2080,7 +2129,8 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
         ffmpeg_command = write_replaced_media_to_disk(output_filename, video_arr,
                                                       None if has_audio_extension else video_file,
                                                       median_slope=median_slope,
-                                                      preserve_original_dispositions=validation_manifest is not None)
+                                                      preserve_original_dispositions=validation_manifest is not None,
+                                                      retained_streams=source_probe['streams'] if replace_ad else None)
         del video_arr
       else:
         video_offset = video_times[0] - audio_desc_times[0]
@@ -2777,6 +2827,8 @@ def command_line_interface():
                       help='Directory alignment data and plots are saved to. Default is "alignment_plots"')
   parser.add_argument('--validation_manifest', metavar='PATH',
                       help='Write measured preservation evidence for one new --stretch_audio output.')
+  parser.add_argument('--replace_ad', action='store_true',
+                      help='Replace one existing AD stream in a new validated stretch output.')
   parser.add_argument("--install-ffmpeg", action="store_true",
                       help="Install the required ffmpeg binaries and then exit. This is meant to be " + \
                            "run from a privileged installer process (e.g. OS X Installer)")
@@ -2812,7 +2864,7 @@ def command_line_interface():
   elif args.video and args.audio:
     return combine(args.video, args.audio, args.stretch_audio, args.yes, args.prepend,
                    args.no_pitch_correction, args.output_dir, args.alignment_dir,
-                   args.validation_manifest)
+                   args.validation_manifest, args.replace_ad)
   else:
     parser.print_usage()
 

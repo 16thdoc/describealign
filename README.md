@@ -191,6 +191,20 @@ measurements. The file is written after the render even when it requires review,
 so callers must check the verdict independently of the exit status. Narration
 completeness and sound quality require a listening review.
 
+#### Replacing existing description
+
+Use `--replace_ad` with `--stretch_audio --validation_manifest <new-json-path>`
+and a new output location. The video must have one audio track identified by
+the title or handler name `Audio Description`, or by a description disposition,
+and a separate soundtrack. The old description is excluded from alignment
+and from the stream copy. The remaining streams keep their order and the
+replacement is appended last. The source file stays untouched.
+
+The manifest records the removed stream index and the zero-based reference
+audio ordinal. Missing or ambiguous descriptions, a missing reference or
+failed stream or chapter preservation prevent a verified replacement.
+Always check the exit status and the verdict before delivery.
+
 #### Adaptive timing during alignment
 
 With `--stretch_audio` and `--validation_manifest`, the aligner samples shared
