@@ -426,19 +426,17 @@ def measured_lag(window):
           and abs(window['lag_seconds']) > MAX_SYNC_LAG_SECONDS)
 
 
-def check_rendered_window(output_path, audio_index, original_pcm, start):
-  margin = .250
-  length = original_pcm.shape[1] / AUDIO_SAMPLE_RATE
-  if start < margin or length < .5:
-    return {'video_seconds': start, 'status': 'inconclusive'}
-  reference = sync_features(original_pcm)
+def decode_rendered_audio(output_path, audio_index, start, length):
   result = subprocess.run(
-    [get_ffmpeg(), '-v', 'error', '-xerror', '-ss', f'{start-margin:.3f}', '-i', str(output_path),
-     '-t', f'{length+2*margin:.3f}', '-map', f'0:a:{audio_index}', '-ac', '2',
+    [get_ffmpeg(), '-nostdin', '-v', 'error', '-xerror', '-ss', f'{start:.6f}', '-i', str(output_path),
+     '-t', f'{length:.6f}', '-map', f'0:a:{audio_index}', '-ac', '2',
      '-ar', str(AUDIO_SAMPLE_RATE), '-f', 's16le', '-'],
     capture_output=True, timeout=30, check=True)
-  observed = sync_features(np.frombuffer(result.stdout, dtype='<i2').reshape(-1, 2).T)
-  reference -= reference.mean(axis=0)
+  return np.frombuffer(result.stdout, dtype='<i2').reshape(-1, 2).T
+
+
+def score_sync_features(reference, observed, start, margin=.250):
+  reference = reference - reference.mean(axis=0)
   reference_norm = np.linalg.norm(reference, axis=0)
   if np.max(reference_norm) < .30 or len(observed) < len(reference)+round(2*margin*100)-1:
     return {'video_seconds': start, 'status': 'inconclusive'}
@@ -457,6 +455,205 @@ def check_rendered_window(output_path, audio_index, original_pcm, start):
           'lag_seconds': lag, 'correlation': scores[peak_index], 'peak_separation': separation}
 
 
+def check_rendered_window(output_path, audio_index, original_pcm, start):
+  margin = .250
+  length = original_pcm.shape[1] / AUDIO_SAMPLE_RATE
+  if start < margin or length < .5:
+    return {'video_seconds': start, 'status': 'inconclusive'}
+  observed = decode_rendered_audio(output_path, audio_index, start-margin, length+2*margin)
+  return score_sync_features(sync_features(original_pcm), sync_features(observed), start)
+
+
+def timing_features(pcm):
+  # Bound temporary float arrays even for multi-hour movies.
+  step = AUDIO_SAMPLE_RATE*30
+  return np.concatenate([sync_features(pcm[:,i:i+step]) for i in range(0, pcm.shape[1], step)])
+
+
+def probe_fit(movie, ad, video, audio, center, length=3.):
+  """Measure residual lag through the proposed map, before replacing movie audio.
+
+  A positive lag means the matching sound occurs later in the AD. Read farther
+  into the source at this movie time to bring it forward.
+  """
+  start = round(center-length/2, 2)
+  i = round(100*start)
+  n = round(100*length)
+  times = np.arange(i-25, i+n+25)/100.
+  positions = 100*np.interp(times, video, audio)
+  if (i < 0 or i+n > len(movie) or times[0] < video[0] or times[-1] > video[-1]
+      or positions[0] < 0 or positions[-1] >= len(ad)-1):
+    return {'video_seconds': start, 'status': 'inconclusive'}
+  left = positions.astype(int)
+  mix = (positions-left)[:, None]
+  observed = ad[left]*(1-mix) + ad[left+1]*mix
+  return score_sync_features(movie[i:i+n], observed, start)
+
+
+def adaptive_probes(movie, ad, video, audio, report):
+  # Every third position is a 15-second survey. Fill in the five-second grid
+  # near weak matches or shifts, including the flanks needed to constrain a fix.
+  centers = np.arange(round(video[0]+3, 2), video[-1]-2., 5.)
+  baseline = set(range(0, len(centers), 3)) | {len(centers)-1}
+  samples = {i: probe_fit(movie, ad, video, audio, float(centers[i])) for i in sorted(baseline)}
+  extra = set()
+  for i, window in samples.items():
+    if window['status'] != 'passed' or round(abs(window['lag_seconds']), 3) >= .040:
+      extra.update(range(max(0, i-4), min(len(centers), i+5)))
+  for i in sorted(extra-baseline):
+    samples[i] = probe_fit(movie, ad, video, audio, float(centers[i]))
+  report['survey_probes'] += len(baseline)
+  report['extra_probes'] += len(samples)-len(baseline)
+  report['inconclusive'] += sum(w['status'] != 'passed' and not measured_lag(w)
+                                for w in samples.values())
+  report['outliers'].extend(w for _, w in sorted(samples.items()) if measured_lag(w))
+  return centers, samples
+
+
+def drift_runs(samples):
+  """Require three consecutive, independent, same-direction peaks beyond tolerance."""
+  def direction(i):
+    w = samples.get(i, {})
+    if w.get('correlation', 0.) < .65 or w.get('peak_separation', 0.) < .08:
+      return 0
+    lag = w['lag_seconds']
+    return 1 if lag > .025 else -1 if lag < -.025 else 0
+
+  for sign, indices in itertools.groupby(range(max(samples)+1), key=direction):
+    if not sign:
+      continue
+    run = list(indices)
+    if any(all(measured_lag(samples[j]) for j in run[k:k+3]) for k in range(len(run)-2)):
+      yield run
+
+
+def confirm_drift(movie, ad, video, audio, centers, samples, run):
+  # Never guess across silence, cuts or missing anchors. Preserve the endpoints.
+  left, right = run[0]-1, run[-1]+1
+  for i in (left, right):
+    w = samples.get(i)
+    if not w or w['status'] != 'passed' or abs(w['lag_seconds']) > .025:
+      return None
+  offsets = np.array([0.] + [samples[i]['lag_seconds'] for i in run] + [0.])
+  if np.max(np.abs(offsets)) > .20 or np.max(np.abs(np.diff(offsets))) > .060001:
+    return None
+  times = centers[left:right+1]
+  new_audio = np.interp(times+offsets, video, audio)
+  if np.any(np.abs(np.diff(new_audio)/np.diff(times)-1) > MAX_RATE_RATIO_DIFF_ALIGN):
+    return None
+
+  # The two seconds between adjacent 3s probes were not used to fit the change.
+  # They must independently demonstrate improvement, with no new timing failures.
+  confirmed = []
+  for t in (times[:-1]+times[1:])/2:
+    old = probe_fit(movie, ad, video, audio, float(t), 2.)
+    new = probe_fit(movie, ad, times, new_audio, float(t), 2.)
+    if measured_lag(new):
+      return None
+    if old['status'] == 'passed' and (new['status'] != 'passed' or
+                                     abs(new['lag_seconds']) > abs(old['lag_seconds'])+.040001):
+      return None
+    if measured_lag(old):
+      if new['status'] != 'passed' or abs(new['lag_seconds']) > abs(old['lag_seconds'])-.04:
+        return None
+      confirmed.append({'video_seconds': new['video_seconds'], 'before': old['lag_seconds'],
+                        'after': new['lag_seconds']})
+  if len(confirmed) < 2:
+    return None
+  return times, new_audio, offsets, confirmed
+
+
+def refine_alignment(spans, movie, ad, metrics, reasons):
+  """Refine timing inside individual continuous spans, never across a gap."""
+  report = {'survey_probes': 0, 'extra_probes': 0, 'inconclusive': 0,
+            'outliers': [], 'corrections': [], 'unresolved': []}
+  metrics['adaptive_alignment'] = report
+  rate = AUDIO_SAMPLE_RATE
+  refined = []
+  for a, b, v, w in spans:
+    if w-v < 25*rate:
+      refined.append((a, b, v, w))
+      continue
+    video, audio = np.array([v, w])/rate, np.array([a, b])/rate
+    centers, samples = adaptive_probes(movie, ad, video, audio, report)
+    points = [(v, a)]
+    for run in drift_runs(samples):
+      change = confirm_drift(movie, ad, video, audio, centers, samples, run)
+      if change is None:
+        report['unresolved'].append([float(centers[run[0]]), float(centers[run[-1]])])
+        continue
+      times, new_audio, offsets, checks = change
+      for t, source in zip(times, new_audio):
+        point = round(float(t)*rate), round(float(source)*rate)
+        if point != points[-1]:
+          points.append(point)
+      report['corrections'].append({'video_seconds': times.tolist(), 'audio_seconds': new_audio.tolist(),
+                                    'offsets_seconds': offsets.tolist(),
+                                    'independent_checks': checks})
+    points.append((w, b))
+    for (v0, a0), (v1, a1) in zip(points, points[1:]):
+      if v1 <= v0 or a1 <= a0 or abs((a1-a0)/(v1-v0)-1) > MAX_RATE_RATIO_DIFF_ALIGN:
+        raise ValueError('Invalid local timing correction')
+      refined.append((a0, a1, v0, v1))
+  if report['unresolved']:
+    reasons.append('adaptive_drift_unresolved')
+  if report['corrections']:
+    metrics.update(audio_retimed=True, replacement_span_count=len(refined))
+  return refined
+
+
+def correction_references(metrics, movie):
+  # Save the strongest independent check from each repair for final mux verification.
+  refs = []
+  for change in metrics.get('adaptive_alignment', {}).get('corrections', []):
+    test = max(change['independent_checks'], key=lambda w: abs(w['before']))
+    start = test['video_seconds']
+    index = round(start*AUDIO_SAMPLE_RATE)
+    refs.append((start, movie[:,index:index+2*AUDIO_SAMPLE_RATE].copy()))
+  return refs
+
+
+def check_short_tail(output_path, audio_index, original_pcm, start):
+  """The restored tail is copied audio. Match its waveform at sample resolution.
+
+  A three-second shared-sound probe cannot work here. Search both directions
+  entirely within the restored audio, without borrowing a matching AD segment.
+  """
+  rate = AUDIO_SAMPLE_RATE
+  margin = round(.100*rate)
+  result = {'video_seconds': start, 'status': 'inconclusive', 'method': 'restored_waveform',
+            'available_seconds': original_pcm.shape[1]/rate}
+  # Use the available ending, leaving room for codec delay and the lag search.
+  observed = decode_rendered_audio(output_path, audio_index, start, result['available_seconds'])
+  count = min(original_pcm.shape[1], observed.shape[1])
+  if count < original_pcm.shape[1] - round(.030*rate) or count-2*margin < round(.04*rate):
+    result['issue'] = 'incomplete_tail'
+    return result
+  ref = original_pcm[:,margin:count-margin].astype(np.float64)
+  ref -= ref.mean(axis=1, keepdims=True)
+  length = ref.shape[1]
+  power = np.sum(ref**2)
+  result['compared_seconds'] = length/rate
+  if power < length:  # Silence and DC contain no usable timing evidence.
+    result['issue'] = 'insufficient_signal'
+    return result
+  signal = observed[:,:count].astype(np.float64)
+  numerator = sum(scipy.signal.correlate(y, x, mode='valid') for x, y in zip(ref, signal))
+  def rolling_sum(values):
+    sums = np.cumsum(np.pad(values, ((0, 0), (1, 0))), axis=1)
+    return sums[:,length:] - sums[:,:-length]
+  energy = np.sum(rolling_sum(signal**2) - rolling_sum(signal)**2/length, axis=0)
+  scores = np.clip(numerator/np.sqrt(power*np.maximum(energy, 1.)), -1., 1.)
+  best = int(np.argmax(scores))
+  lag = (best-margin)/rate
+  correlation = float(scores[best])
+  separation = correlation - float(np.max(scores[np.abs(np.arange(len(scores))-best) > .010*rate]))
+  result.update(lag_seconds=lag, correlation=correlation, peak_separation=separation)
+  if abs(lag) <= MAX_SYNC_LAG_SECONDS and reliable_sync_peak(correlation, separation):
+    result['status'] = 'passed'
+  return result
+
+
 def get_sync_windows(metrics, original_pcm):
   def sample_window(start, length):
     first_sample = round(start * AUDIO_SAMPLE_RATE)
@@ -471,7 +668,12 @@ def get_sync_windows(metrics, original_pcm):
   tail = None
   if metrics['tail_original_seconds'] > .250:
     shared.append(sample_window(round(last-3.2, 2), 3.))
-    tail = sample_window(round(last+.15, 2), min(3., round(metrics['tail_original_seconds']-.45, 2)))
+    duration = metrics['tail_original_seconds']
+    if duration < .950:
+      # Start strictly after the join. No negative lengths or samples beyond EOF.
+      tail = sample_window(last+.005, duration-.005)
+    else:
+      tail = sample_window(round(last+.15, 2), min(3., round(duration-.45, 2)))
   return shared, tail
 
 
@@ -692,7 +894,7 @@ def verify_original_streams(source, rendered):
 
 
 def write_validation_manifest(manifest_path, video_path, ad_path, output_path, metrics, reasons,
-                              references, source_probe, recheck_refs=None):
+                              references, source_probe, recheck_refs=None, correction_refs=()):
   # This sidecar is only authoritative for a newly rendered, explicitly scoped output.
   audio_index = sum(stream['codec_type'] == 'audio' for stream in source_probe['streams'])
   rendered_probe = ffmpeg.probe(output_path, cmd=get_ffprobe(), show_chapters=None)
@@ -702,6 +904,7 @@ def write_validation_manifest(manifest_path, video_path, ad_path, output_path, m
     reasons.append('original_stream_preservation_unverified')
   shared = []
   tail = None
+  corrected = []
   if references:
     shared_refs, tail_ref = references
     try:
@@ -709,9 +912,18 @@ def write_validation_manifest(manifest_path, video_path, ad_path, output_path, m
                 for start, pcm in shared_refs]
       if tail_ref:
         start, pcm = tail_ref
-        tail = check_rendered_window(output_path, audio_index, pcm, start)
+        check_tail = check_short_tail if metrics['tail_original_seconds'] < .950 else check_rendered_window
+        tail = check_tail(output_path, audio_index, pcm, start)
+      for start, pcm in correction_refs:
+        corrected.append(check_rendered_window(output_path, audio_index, pcm, start))
     except (subprocess.SubprocessError, OSError, ValueError):
       reasons.append('post_render_decode_failed')
+  adaptive = metrics.get('adaptive_alignment')
+  if adaptive and adaptive['corrections']:
+    adaptive['rendered_checks'] = corrected
+    if (len(corrected) != len(adaptive['corrections'])
+        or any(w['status'] != 'passed' for w in corrected)):
+      reasons.append('adaptive_render_unverified')
   def measure(start, source):
     if not recheck_refs or (start, source) not in recheck_refs:
       raise ValueError('Missing original reference for sync recheck')
@@ -1839,6 +2051,18 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
             video_arr.shape[1], audio_desc_arr.shape[1], float(movie_duration))
           if no_pitch_correction and abs(1-median_slope) > JUST_NOTICEABLE_DIFF_IN_FREQ_RATIO:
             reasons.append('pitch_correction_disabled')
+          if (any(w-v >= 25*AUDIO_SAMPLE_RATE for _, _, v, w in spans)
+              and not {'nonmonotonic_alignment', 'unsupported_rate', 'pitch_correction_disabled'}.intersection(reasons)):
+            spans = refine_alignment(spans, timing_features(video_arr), timing_features(audio_desc_arr),
+                                     metrics, reasons)
+            changes = metrics['adaptive_alignment']['corrections']
+            if changes:
+              # Keep original cut boundaries in the plot, including skipped spans.
+              knots = dict(zip(video_times, audio_desc_times))
+              for change in changes:
+                knots.update(zip(change['video_seconds'], change['audio_seconds']))
+              video_times, audio_desc_times = np.array(sorted(knots.items())).T
+          correction_refs = correction_references(metrics, video_arr)
           references = get_sync_windows(metrics, video_arr) if spans else None
           plan = sync_recheck_plan(metrics, reasons, [t for t, _ in references[0]]) if references else {}
           recheck_refs = freeze_sync_references(plan, video_arr, audio_desc_arr)
@@ -1882,7 +2106,7 @@ def combine(video, audio, stretch_audio=False, yes=False, prepend="ad_", no_pitc
                        median_slope, stretch_audio, no_pitch_correction, ffmpeg_command)
       if validation_manifest is not None:
         write_validation_manifest(validation_manifest, video_file, audio_desc_file, output_filename,
-                                  metrics, reasons, references, source_probe, recheck_refs)
+                                  metrics, reasons, references, source_probe, recheck_refs, correction_refs)
 
     except Exception as e:
       failures.append((video_file, audio_desc_file, str(e)))

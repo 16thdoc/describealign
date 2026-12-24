@@ -191,6 +191,32 @@ measurements. The file is written after the render even when it requires review,
 so callers must check the verdict independently of the exit status. Narration
 completeness and sound quality require a listening review.
 
+#### Adaptive timing during alignment
+
+With `--stretch_audio` and `--validation_manifest`, the aligner samples shared
+sound every 15 seconds inside continuous matches of at least 25 seconds. Weak
+matches and offsets of 40 ms or more trigger checks every 5 seconds nearby.
+An isolated mismatch cannot change the timing.
+
+A local adjustment needs three consecutive strong offsets beyond the 81 ms
+tolerance in the same direction, with stable matches on both sides. The
+adjustment is limited to 200 ms and can change by at most 60 ms per five
+seconds. The original endpoints and gaps stay in place. At least two separate
+windows between the probes must improve by 40 ms or more and pass the sync
+check. The strongest of those checks must also pass on the encoded track.
+
+`metrics.adaptive_alignment` records probe counts, outliers, timing changes,
+independent checks and unresolved ranges. Sustained drift that cannot be safely
+corrected triggers `adaptive_drift_unresolved`. A failed confirmation on the
+rendered track triggers `adaptive_render_unverified`. Coverage, edit and
+original-stream checks still apply.
+
+For a restored ending longer than 250 ms and shorter than 950 ms, validation
+compares the stereo waveform inside the restored section, leaving room to
+measure lag in both directions. The result appears in
+`metrics.post_render_sync.restored_tail_window` with method `restored_waveform`.
+Silence, truncated audio and ambiguous matches remain inconclusive.
+
 #### Second sync check
 
 The validation path retries weak matches automatically for a single continuous
